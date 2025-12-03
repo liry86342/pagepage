@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<title>AI推論（修正版）</title>
+</head>
+<body>
+
+<h2>AI推論</h2>
+
+<input type="file" id="modelFile" accept=".onnx"><br><br>
+
+テキスト入力:<br>
+<textarea id="inputText" rows="3" cols="40"></textarea><br><br>
+
+max_tokens: <input type="number" id="maxTokens" value="50"><br>
+temperature: <input type="number" step="0.1" id="temperature" value="1.0"><br>
+top-k: <input type="number" id="topK" value="50"><br>
+top-p: <input type="number" step="0.01" id="topP" value="0.9"><br><br>
+
+<button id="runBtn" disabled>推論実行</button>
+
+<pre id="log"></pre>
+
+<script type="module">
+import * as ort from "https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js";
+
+// ================================
+// WASM設定（undefined防止・最新版仕様対応）
+// ================================
+ort.env.wasm = ort.env.wasm || {};
+orth.env.wasm.simd = true;
+orth.env.wasm.numThreads = navigator.hardwareConcurrency;
+orth.env.wasm.proxy = true;
+orth.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/";
+
+const log = (...m) => {
+    document.getElementById("log").textContent += m.join(" ") + "\n";
+};
+
+let session = null;
+
+// ================================
+// ONNXモデル読み込み
+// ================================
+document.getElementById("modelFile").addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    log("モデル読み込み開始:", file.name);
+
+    const buf = await file.arrayBuffer();
+
+    const providers = [];
+
+    if (ort.env.webgpu && await ort.env.webgpu.isWebGPUAvailable()) {
+        providers.push("webgpu");
+        log("WebGPU: 有効");
+    } else {
+        log("WebGPU: 無効 → WASM使用");
+    }
+
+    providers.push("wasm");
+
+    session = await ort.InferenceSession.create(buf, {
+        executionProviders: providers,
+        graphOptimizationLevel: "all",
+        enableCpuMemArena: true,
+        enableMemPattern: true
+    });
+
+    log("モデル読み込み完了！");
+    document.getElementById("runBtn").disabled = false;
+});
+
+
+// ================================
+// トークナイズ
+// ================================
+function tokenize(text) {
+    return text.split("").map(c => c.charCodeAt(0));
+}
+
+function detokenize(ids) {
+    return ids.map(x => String.fromCharCode(x)).join("");
+}
+
+
+// ================================
+// サンプリング
+// ================================
+function sampleLogits(logits, temperature, topK, topP) {
+    let probs = logits.map(x => Math.exp(x / temperature));
+    let sum = probs.reduce((a, b) => a + b, 0);
+    probs = probs.map(p => p / sum);
+
+    if (topK > 0) {
+        const sorted = [...probs].map((p, i) => [p, i])
+            .sort((a, b) => b[0] - a[0])
+            .slice(0, topK);
+        const allowed = new Set(sorted.map(x => x[1]));
+        probs = probs.map((p, i) => allowed.has(i) ? p : 0);
+    }
+
+    if (topP < 1.0) {
+        const sorted = [...probs].map((p, i) => [p, i])
+            .sort((a, b) => b[0] - a[0]);
+
+        let cumulative = 0;
+        let cut = [];
+        for (const [p, i] of sorted) {
+            cumulative += p;
+            cut.push(i);
+            if (cumulative >= topP) break;
+        }
+        const allowed = new Set(cut);
+        probs = probs.map((p, i) => allowed.has(i) ? p : 0);
+    }
+
+    let newSum = probs.reduce((a, b) => a + b, 0);
+    probs = probs.map(p => p / newSum);
+
+    const r = Math.random();
+    let acc = 0;
+    for (let i = 0; i < probs.length; i++) {
+        acc += probs[i];
+        if (r < acc) return i;
+    }
+    return probs.length - 1;
+}
+
+
+// ================================
+// 推論ループ
+// ================================
+document.getElementById("runBtn").onclick = async () => {
+
+    const maxTokens = Number(document.getElementById("maxTokens").value);
+    const temperature = Number(document.getElementById("temperature").value);
+    const topK = Number(document.getElementById("topK").value);
+    const topP = Number(document.getElementById("topP").value);
+
+    const text = document.getElementById("inputText").value;
+    let tokens = tokenize(text);
+
+    log("推論開始...");
+    let generated = [];
+
+    for (let step = 0; step < maxTokens; step++) {
+        const input = new ort.Tensor("int32", Int32Array.from(tokens), [1, tokens.length]);
+        const out = await session.run({ input });
+
+        const logits = out.logits.data;
+
+        const nextId = sampleLogits(
+            logits,
+            temperature,
+            topK,
+            topP
+        );
+
+        tokens.push(nextId);
+        generated.push(nextId);
+    }
+
+    const result = detokenize(generated);
+    log("生成テキスト:\n" + result);
+};
+</script>
+
+</body>
+</html>
